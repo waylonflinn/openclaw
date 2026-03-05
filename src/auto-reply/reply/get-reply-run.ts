@@ -486,6 +486,7 @@ export async function runPreparedReply(
       sessionKey,
       messageProvider: resolveOriginMessageProvider({
         originatingChannel: ctx.OriginatingChannel ?? sessionCtx.OriginatingChannel,
+        lastChannel: sessionEntry?.lastChannel,
         // Prefer Provider over Surface for fallback channel identity.
         // Surface can carry relayed metadata (for example "webchat") while Provider
         // still reflects the active channel that should own tool routing.

@@ -465,11 +465,48 @@ type PayloadMessage = {
 };
 
 /**
- * Inject cache_control into the system message for OpenRouter Anthropic models.
- * OpenRouter passes through Anthropic's cache_control field — caching the system
- * prompt avoids re-processing it on every request.
+ * Resolve cacheRetention from extraParams for OpenRouter Anthropic models,
+ * supporting both new `cacheRetention` and legacy `cacheControlTtl` values.
+ *
+ * Mapping: "5m" → "short", "1h" → "long"
+ * Defaults to "short" when not explicitly configured.
  */
-function createOpenRouterSystemCacheWrapper(baseStreamFn: StreamFn | undefined): StreamFn {
+function resolveOpenRouterCacheRetention(
+  extraParams: Record<string, unknown> | undefined,
+): CacheRetention {
+  const val = extraParams?.cacheRetention;
+  if (val === "none" || val === "short" || val === "long") {
+    return val;
+  }
+  const legacy = extraParams?.cacheControlTtl;
+  if (legacy === "1h") {
+    return "long";
+  }
+  if (legacy === "5m") {
+    return "short";
+  }
+  return "short";
+}
+
+function injectCacheControlOnLastBlock(msg: PayloadMessage, cacheControl: object) {
+  if (typeof msg.content === "string") {
+    msg.content = [{ type: "text", text: msg.content, cache_control: cacheControl }];
+  } else if (Array.isArray(msg.content) && msg.content.length > 0) {
+    const last = msg.content[msg.content.length - 1];
+    if (last && typeof last === "object") {
+      (last as Record<string, unknown>).cache_control = cacheControl;
+    }
+  }
+}
+
+/**
+ * Inject cache_control into system/developer messages for OpenRouter Anthropic models.
+ * Caching the system prompt avoids re-processing it on every request.
+ */
+function createOpenRouterSystemCacheControlWrapper(
+  baseStreamFn: StreamFn | undefined,
+  cacheControl: object,
+): StreamFn {
   const underlying = baseStreamFn ?? streamSimple;
   return (model, context, options) => {
     if (
@@ -490,22 +527,142 @@ function createOpenRouterSystemCacheWrapper(baseStreamFn: StreamFn | undefined):
             if (msg.role !== "system" && msg.role !== "developer") {
               continue;
             }
-            if (typeof msg.content === "string") {
-              msg.content = [
-                { type: "text", text: msg.content, cache_control: { type: "ephemeral" } },
-              ];
-            } else if (Array.isArray(msg.content) && msg.content.length > 0) {
-              const last = msg.content[msg.content.length - 1];
-              if (last && typeof last === "object") {
-                (last as Record<string, unknown>).cache_control = { type: "ephemeral" };
-              }
-            }
+            injectCacheControlOnLastBlock(msg, cacheControl);
           }
         }
         originalOnPayload?.(payload);
       },
     });
   };
+}
+
+/**
+ * Inject cache_control on the last message in the payload (any role) to cache
+ * the full conversation history prefix. Also upgrades any bare { type: "ephemeral" }
+ * blocks (no ttl field) to the given cacheControl to prevent ordering violations
+ * when cacheRetention is "long" (Anthropic rejects ttl=1h after ttl=5m).
+ */
+function createOpenRouterConversationCacheControlWrapper(
+  baseStreamFn: StreamFn | undefined,
+  cacheControl: object,
+): StreamFn {
+  const underlying = baseStreamFn ?? streamSimple;
+  return (model, context, options) => {
+    if (
+      typeof model.provider !== "string" ||
+      typeof model.id !== "string" ||
+      !isOpenRouterAnthropicModel(model.provider, model.id)
+    ) {
+      return underlying(model, context, options);
+    }
+
+    const originalOnPayload = options?.onPayload;
+    return underlying(model, context, {
+      ...options,
+      onPayload: (payload) => {
+        const payloadObj = payload as Record<string, unknown>;
+
+        // Inject cache_control on the last tool definition to cache the tools prefix.
+        // Anthropic's cache prefix order is: tools → system → messages. Without a
+        // cache_control marker on the tools array, any request involving tool_use or
+        // tool_result blocks causes a full cache miss even when the system prompt and
+        // conversation history are unchanged.
+        const tools = payloadObj?.tools;
+        if (Array.isArray(tools) && tools.length > 0) {
+          const lastTool = tools[tools.length - 1] as Record<string, unknown>;
+          if (lastTool && typeof lastTool === "object") {
+            lastTool.cache_control = cacheControl;
+          }
+        }
+
+        const messages = payloadObj?.messages;
+        if (Array.isArray(messages) && messages.length > 0) {
+          // Inject cache_control on the last message to create a conversation history breakpoint.
+          const lastMsg = messages[messages.length - 1] as PayloadMessage;
+          injectCacheControlOnLastBlock(lastMsg, cacheControl);
+
+          // Upgrade bare { type: "ephemeral" } blocks (no ttl field) to cacheControl
+          // to prevent ordering violations: Anthropic rejects ttl=1h after ttl=5m.
+          // Sweep tools, system, and messages as described in the Anthropic docs.
+          const cacheControlHasTtl = "ttl" in (cacheControl as Record<string, unknown>);
+          if (cacheControlHasTtl) {
+            upgradeBareCacheControlBlocks(payloadObj, cacheControl);
+          }
+        }
+        originalOnPayload?.(payload);
+      },
+    });
+  };
+}
+
+/**
+ * Upgrade all bare { type: "ephemeral" } cache_control blocks (no ttl field) in the
+ * payload to the given cacheControl. Sweeps tools, system message content, and messages.
+ */
+function upgradeBareCacheControlBlocks(payloadObj: Record<string, unknown>, cacheControl: object) {
+  function upgradeBlock(block: unknown) {
+    if (block && typeof block === "object" && !Array.isArray(block)) {
+      const obj = block as Record<string, unknown>;
+      const cc = obj.cache_control;
+      if (
+        cc &&
+        typeof cc === "object" &&
+        !Array.isArray(cc) &&
+        (cc as Record<string, unknown>).type === "ephemeral" &&
+        !("ttl" in (cc as Record<string, unknown>))
+      ) {
+        obj.cache_control = cacheControl;
+      }
+    }
+  }
+
+  function upgradeContentBlocks(content: unknown) {
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        upgradeBlock(block);
+      }
+    }
+  }
+
+  // Sweep tools
+  const tools = payloadObj.tools;
+  if (Array.isArray(tools)) {
+    for (const tool of tools) {
+      upgradeBlock(tool);
+    }
+  }
+
+  // Sweep messages (all content blocks)
+  const messages = payloadObj.messages;
+  if (Array.isArray(messages)) {
+    for (const msg of messages as PayloadMessage[]) {
+      upgradeContentBlocks(msg.content);
+    }
+  }
+}
+
+/**
+ * Create a streamFn that injects cache_control for OpenRouter Anthropic models
+ * based on the resolved cacheRetention setting. When "long", uses ttl=1h; when
+ * "short", uses bare ephemeral (5-minute default). When "none", no injection.
+ *
+ * Two breakpoints are injected per request (well within Anthropic's limit of 4):
+ * 1. System/developer message — caches the system prompt
+ * 2. Last message — caches the full conversation history prefix
+ */
+function createOpenRouterCacheWrapper(
+  baseStreamFn: StreamFn | undefined,
+  cacheRetention: CacheRetention,
+): StreamFn {
+  if (cacheRetention === "none") {
+    return baseStreamFn ?? streamSimple;
+  }
+  const cacheControl =
+    cacheRetention === "long" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+  let fn = baseStreamFn;
+  fn = createOpenRouterSystemCacheControlWrapper(fn, cacheControl);
+  fn = createOpenRouterConversationCacheControlWrapper(fn, cacheControl);
+  return fn;
 }
 
 /**
@@ -938,7 +1095,8 @@ export function applyExtraParamsToAgent(
     const skipReasoningInjection = modelId === "auto" || isOpenRouterReasoningUnsupported(modelId);
     const openRouterThinkingLevel = skipReasoningInjection ? undefined : thinkingLevel;
     agent.streamFn = createOpenRouterWrapper(agent.streamFn, openRouterThinkingLevel);
-    agent.streamFn = createOpenRouterSystemCacheWrapper(agent.streamFn);
+    const openRouterCacheRetention = resolveOpenRouterCacheRetention(merged);
+    agent.streamFn = createOpenRouterCacheWrapper(agent.streamFn, openRouterCacheRetention);
   }
 
   if (provider === "amazon-bedrock" && !isAnthropicBedrockModel(modelId)) {

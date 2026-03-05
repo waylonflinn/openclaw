@@ -585,7 +585,8 @@ export async function compactEmbeddedPiSessionDirect(
         settingsManager,
         resourceLoader,
       });
-      applySystemPromptOverrideToSession(session, systemPromptOverride());
+      const resolvedSystemPrompt = systemPromptOverride();
+      applySystemPromptOverrideToSession(session, resolvedSystemPrompt);
 
       try {
         const prior = await sanitizeSessionHistory({
